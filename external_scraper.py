@@ -4588,8 +4588,12 @@ class ExternalScraper(SiteEnginesMixin):
     def _open_system_chrome(self, start_url, remote_debugging=False,
                             user_data_dir=None, hidden=False,
                             headless=False, window_size=None,
-                            window_position=None):
-        """Open installed Chrome as a normal process using our profile."""
+                            window_position=None, lang=None):
+        """Open installed Chrome as a normal process using our profile.
+
+        ``lang`` (e.g. ``'en-US'``) forces the UI language and the
+        Accept-Language / navigator.languages of the launched browser.
+        """
         chrome_path = self._find_chrome_executable()
         if not chrome_path:
             return None, None
@@ -4607,6 +4611,15 @@ class ExternalScraper(SiteEnginesMixin):
             "--disable-session-crashed-bubble",
             "--hide-crash-restore-bubble",
         ]
+        if lang:
+            accept_languages = self._chrome_accept_languages(lang)
+            self._seed_chrome_profile_locale(
+                user_data_dir, lang, accept_languages
+            )
+            args.extend([
+                f"--lang={lang}",
+                f"--accept-lang={accept_languages}",
+            ])
         if headless:
             args.extend([
                 "--headless=new",
@@ -4662,6 +4675,56 @@ class ExternalScraper(SiteEnginesMixin):
 
         proc = subprocess.Popen(args, **popen_kwargs)
         return proc, port
+
+    @staticmethod
+    def _chrome_accept_languages(lang):
+        """'en-US' -> 'en-US,en'; Chrome's intl.accept_languages format."""
+        base = lang.split('-', 1)[0]
+        return lang if base == lang else f'{lang},{base}'
+
+    @staticmethod
+    def _seed_chrome_profile_locale(user_data_dir, lang, accept_languages):
+        """Write the locale into the profile before Chrome starts.
+
+        On Windows Chrome ignores --lang for the UI and takes it from
+        Local State, and navigator.languages comes from Preferences, so
+        the flags alone are not enough. Existing keys are merged, not
+        replaced.
+        """
+        def merge(path, section, values):
+            data = {}
+            try:
+                with open(path, 'r', encoding='utf-8') as handle:
+                    loaded = json.load(handle)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, ValueError):
+                pass
+            current = data.get(section)
+            if not isinstance(current, dict):
+                current = {}
+            current.update(values)
+            data[section] = current
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as handle:
+                json.dump(data, handle)
+
+        try:
+            merge(
+                os.path.join(user_data_dir, 'Local State'),
+                'intl',
+                {'app_locale': lang},
+            )
+            merge(
+                os.path.join(user_data_dir, 'Default', 'Preferences'),
+                'intl',
+                {
+                    'accept_languages': accept_languages,
+                    'selected_languages': accept_languages,
+                },
+            )
+        except OSError:
+            pass
 
     def _backup_storage_state(self):
         """Persist cookies/localStorage as an extra guard against profile loss."""
@@ -11848,6 +11911,7 @@ async ({ urls, concurrency }) => {
                 user_data_dir=profile_dir,
                 window_size=(width, height),
                 window_position=(x, y),
+                lang='en-US',
             )
             if not process or not port or not self._wait_for_cdp(port, timeout=15):
                 raise RuntimeError('installed Chrome did not expose DevTools')
